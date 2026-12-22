@@ -13,9 +13,10 @@ import java.util.HashMap;
 
 public class FreeformWindowManager {
     private static final HashMap<String, FreeformWindow> freeformWindows = new HashMap<>(1);
+    private static boolean hiddenForRecents;
     private static final String TAG = "FreeformWindowManager";
 
-    public static void addWindow(
+    public static synchronized void addWindow(
             Handler handler, Context context,
             String packageName, String activityName, int userId, int taskId,
             PendingIntent pendingIntent, int width, int height, int densityDpi) {
@@ -35,13 +36,26 @@ public class FreeformWindowManager {
     /**
      * @param freeformId packageName,activityName,userId
      */
-    public static void removeWindow(String freeformId, Boolean close) {
+    public static synchronized void removeWindow(String freeformId, Boolean close) {
         FreeformWindow removedWindow = freeformWindows.remove(freeformId);
         if (close && removedWindow != null)
             removedWindow.close();
     }
 
-    public static void removeWindow(String freeformId) {
+    public static synchronized void removeWindow(String freeformId) {
         removeWindow(freeformId, false /*close*/);
+    }
+
+    /** Hides all windows while recents is shown, as they would cover it otherwise. */
+    public static synchronized void setHiddenForRecents(boolean hidden) {
+        if (hiddenForRecents == hidden) return;
+        hiddenForRecents = hidden;
+        for (FreeformWindow window : freeformWindows.values()) {
+            window.setHiddenForRecents(hidden);
+        }
+    }
+
+    public static synchronized boolean isHiddenForRecents() {
+        return hiddenForRecents;
     }
 }

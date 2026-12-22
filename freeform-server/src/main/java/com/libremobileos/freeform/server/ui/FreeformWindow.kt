@@ -65,6 +65,7 @@ class FreeformWindow(
     private val destroyRunnable = Runnable { destroy("destroyRunnable", true) }
     private var isClosing = false
     private var isViewRemoved = false
+    private var isHiddenForRecents = false
     private val finishCloseRunnable = Runnable {
         removeViewNow()
         removeTask()
@@ -113,6 +114,8 @@ class FreeformWindow(
         private const val HOME_CLOSE_FINISH_TIMEOUT_MS = 2000L
         private const val WINDOW_CORNER_RADIUS_DP = 16
         private const val MINIMIZED_CORNER_RADIUS_DP = 12
+        private const val RECENTS_FADE_DURATION_MS = 150L
+        private val RECENTS_FADE_INTERPOLATOR = PathInterpolator(0.2f, 0f, 0f, 1f)
     }
 
     init {
@@ -362,6 +365,7 @@ class FreeformWindow(
         
         runCatching {
             windowManager.addView(freeformLayout, windowParams)
+            if (FreeformWindowManager.isHiddenForRecents()) updateHiddenForRecents(true, false)
             SystemServiceHolder.windowManager.watchRotation(rotationWatcher, Display.DEFAULT_DISPLAY)
             windowManagerInt.registerDisplaySecureContentListener(this)
         }.onFailure {
@@ -469,6 +473,35 @@ class FreeformWindow(
 
     fun getFreeformId(): String {
         return "${appConfig.packageName},${appConfig.activityName},${appConfig.userId}"
+    }
+
+    fun setHiddenForRecents(hidden: Boolean) {
+        handler.post { updateHiddenForRecents(hidden, true) }
+    }
+
+    /**
+     * Fades the window out while recents is shown and lets touches through to it.
+     * Called in system handler
+     */
+    private fun updateHiddenForRecents(hidden: Boolean, animate: Boolean) {
+        if (isClosing || isViewRemoved || isHiddenForRecents == hidden) return
+        val layout = freeformLayout ?: return
+        isHiddenForRecents = hidden
+        windowParams.flags = if (hidden) {
+            windowParams.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+        } else {
+            windowParams.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+        }
+        runCatching { windowManager.updateViewLayout(layout, windowParams) }
+            .onFailure { Slog.w(TAG, "updateViewLayout failed: $it") }
+        layout.animate().cancel()
+        if (!hidden) layout.visibility = View.VISIBLE
+        layout.animate()
+            .alpha(if (hidden) 0f else 1f)
+            .setDuration(if (animate) RECENTS_FADE_DURATION_MS else 0)
+            .setInterpolator(RECENTS_FADE_INTERPOLATOR)
+            .withEndAction { if (isHiddenForRecents) layout.visibility = View.INVISIBLE }
+            .start()
     }
 
     /**
