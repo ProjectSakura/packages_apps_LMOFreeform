@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.drawable.Drawable
 import android.graphics.PixelFormat
+import android.graphics.Rect
 import android.graphics.SurfaceTexture
 import android.os.Build
 import android.os.Handler
@@ -20,11 +21,14 @@ import android.view.TextureView
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
+import android.view.animation.PathInterpolator
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.TextView
 import com.android.server.LocalServices
+import com.android.server.wm.LMOFreeformWindowAnimator
 import com.android.server.wm.WindowManagerInternal
+import com.libremobileos.freeform.ILMOFreeformCloseCallback
 import com.libremobileos.freeform.ILMOFreeformDisplayCallback
 import com.libremobileos.freeform.server.Debug.dlog
 import com.libremobileos.freeform.server.LMOFreeformServiceHolder
@@ -59,7 +63,13 @@ class FreeformWindow(
     private val hangUpGestureListener = HangUpGestureListener(this)
     private val defaultDisplayInfo = DisplayInfo()
     private val destroyRunnable = Runnable { destroy("destroyRunnable", true) }
-    
+    private var isClosing = false
+    private var isViewRemoved = false
+    private val finishCloseRunnable = Runnable {
+        removeViewNow()
+        removeTask()
+    }
+
     private var appPackageName: String = ""
     private var appIcon: Drawable? = null
     private var isInitialized = false
@@ -95,6 +105,14 @@ class FreeformWindow(
         private const val FREEFORM_PACKAGE = "com.libremobileos.freeform"
         private const val FREEFORM_LAYOUT = "view_freeform"
         private const val WINDOW_DESTROY_WAIT_MS = 10000L
+        private const val CLOSE_ANIM_DURATION_MS = 200L
+        private const val CLOSE_ANIM_SCALE = 0.85f
+        private val CLOSE_ANIM_INTERPOLATOR = PathInterpolator(0.3f, 0f, 0.8f, 0.15f)
+        // How long the launcher gets to take over the close animation, and to finish it.
+        private const val HOME_CLOSE_START_TIMEOUT_MS = 300L
+        private const val HOME_CLOSE_FINISH_TIMEOUT_MS = 2000L
+        private const val WINDOW_CORNER_RADIUS_DP = 16
+        private const val MINIMIZED_CORNER_RADIUS_DP = 12
     }
 
     init {
@@ -453,35 +471,159 @@ class FreeformWindow(
         return "${appConfig.packageName},${appConfig.activityName},${appConfig.userId}"
     }
 
+    /**
+     * Animates the whole window out before removing the task, so the app content does not
+     * disappear ahead of its frame. The launcher closes it into its app icon or the Dynamic Bar
+     * island like any app going home, otherwise it scales and fades out in place.
+     */
     fun close() {
         dlog(TAG, "close()")
+        handler.post {
+            if (isClosing) return@post
+            isClosing = true
+            val layout = freeformLayout
+            if (layout == null || !layout.isAttachedToWindow) {
+                finishCloseRunnable.run()
+                return@post
+            }
+            if (!startHomeCloseAnimation(layout)) playCloseAnimation(layout)
+        }
+    }
+
+    /**
+     * Called in system handler
+     */
+    private fun playCloseAnimation(layout: View) {
+        // In case the animation never ends, e.g. the view gets detached meanwhile.
+        handler.postDelayed(finishCloseRunnable, CLOSE_ANIM_DURATION_MS * 2)
+        layout.animate().cancel()
+        layout.animate()
+            .scaleX(CLOSE_ANIM_SCALE)
+            .scaleY(CLOSE_ANIM_SCALE)
+            .alpha(0f)
+            .setDuration(CLOSE_ANIM_DURATION_MS)
+            .setInterpolator(CLOSE_ANIM_INTERPOLATOR)
+            .withEndAction {
+                handler.removeCallbacks(finishCloseRunnable)
+                finishCloseRunnable.run()
+            }
+            .start()
+    }
+
+    /**
+     * Hands the window to the launcher to close it like an app going home.
+     * Called in system handler
+     */
+    private fun startHomeCloseAnimation(layout: View): Boolean {
+        val animator = FreeformCloseAnimation.animator ?: return false
+        val windowToken = layout.windowToken ?: return false
+        var leashAnimator: LMOFreeformWindowAnimator? = null
+        var done = false
+
+        // Remove the window while the leash still hides it, then hand the leash back.
+        fun finishHomeClose() {
+            if (done) return
+            done = true
+            finishCloseRunnable.run()
+            leashAnimator?.finish()
+        }
+
+        // The launcher could not animate the window, so animate it here instead.
+        fun fallBack() {
+            if (done) return
+            done = true
+            leashAnimator?.finish()
+            playCloseAnimation(layout)
+        }
+
+        // Removing the window must not play an exit animation, which would take over the leash
+        // and bring the window back after the launcher animated it away.
+        windowParams.windowAnimations = 0
+        runCatching { windowManager.updateViewLayout(layout, windowParams) }
+            .onFailure { Slog.w(TAG, "updateViewLayout failed: $it") }
+
+        val startTimeout = Runnable { fallBack() }
+        val finishTimeout = Runnable { finishHomeClose() }
+        val windowAnimator = LMOFreeformWindowAnimator.start(windowToken) {
+            handler.post {
+                handler.removeCallbacks(startTimeout)
+                handler.removeCallbacks(finishTimeout)
+                finishHomeClose()
+            }
+        } ?: return false
+        leashAnimator = windowAnimator
+
+        val location = IntArray(2)
+        layout.getLocationOnScreen(location)
+        val bounds = Rect(location[0], location[1],
+            location[0] + layout.width, location[1] + layout.height)
+        val cornerRadius = (if (freeformConfig.isHangUp) MINIMIZED_CORNER_RADIUS_DP
+            else WINDOW_CORNER_RADIUS_DP) * context.resources.displayMetrics.density
+        val callback = object : ILMOFreeformCloseCallback.Stub() {
+            override fun onAnimationStarted(started: Boolean) {
+                handler.post {
+                    handler.removeCallbacks(startTimeout)
+                    if (started) {
+                        handler.postDelayed(finishTimeout, HOME_CLOSE_FINISH_TIMEOUT_MS)
+                    } else {
+                        fallBack()
+                    }
+                }
+            }
+
+            override fun onAnimationFinished() {
+                handler.post {
+                    handler.removeCallbacks(finishTimeout)
+                    finishHomeClose()
+                }
+            }
+        }
+        handler.postDelayed(startTimeout, HOME_CLOSE_START_TIMEOUT_MS)
+        runCatching {
+            animator.animateClose(appConfig.packageName, appConfig.userId,
+                windowAnimator.leash, bounds, cornerRadius, callback)
+        }.onFailure {
+            Slog.w(TAG, "animateClose failed: $it")
+            handler.removeCallbacks(startTimeout)
+            fallBack()
+        }
+        return true
+    }
+
+    private fun removeTask() {
         runCatching {
             SystemServiceHolder.activityTaskManager.removeTask(freeformTaskStackListener!!.taskId)
-            removeView()
+            handler.removeCallbacks(destroyRunnable)
+            handler.postDelayed(destroyRunnable, WINDOW_DESTROY_WAIT_MS)
         }.onFailure { exception ->
             Slog.e(TAG, "removeTask failed: ", exception)
-            destroy("window.close() fallback")
+            handler.post { destroy("window.close() fallback") }
         }
     }
 
     fun removeView(runDestroy: Boolean = true) {
         dlog(TAG, "removeView($runDestroy)")
         handler.removeCallbacks(destroyRunnable)
-        
-        freeformLayout?.let { layout ->
-            handler.post {
-                runCatching {
-                    windowManager.removeViewImmediate(layout)
-                    dlog(TAG, "removeView success")
-                }.onFailure { exception ->
-                    Slog.e(TAG, "removeView failed $exception")
-                }
-            }
-        }
-        
+        handler.post { removeViewNow() }
+
         // wait for onTaskRemoved(), but take it into our own hands in case its never triggered.
         if (runDestroy)
             handler.postDelayed(destroyRunnable, WINDOW_DESTROY_WAIT_MS)
+    }
+
+    /**
+     * Called in system handler
+     */
+    private fun removeViewNow() {
+        if (isViewRemoved) return
+        val layout = freeformLayout ?: return
+        runCatching {
+            windowManager.removeViewImmediate(layout)
+            isViewRemoved = true
+            dlog(TAG, "removeView success")
+        }.onFailure { exception ->
+            Slog.e(TAG, "removeView failed $exception")
+        }
     }
 
     fun destroy(callReason: String, shouldRemoveTask: Boolean = false) {
